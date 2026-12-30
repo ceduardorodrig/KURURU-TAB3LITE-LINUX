@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/kururu-common",
     "crates/kururu-su",
     "crates/kururu-display",
     "crates/kururu-wake",

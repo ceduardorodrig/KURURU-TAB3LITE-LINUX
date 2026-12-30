@@ -1,40 +1,20 @@
 mod home_gate;
 
 use home_gate::{Config, HomeGate, Runner, Stamp, SystemRunner, Verdict};
+use kururu_common::timestamp_str;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-const BROADCAST_ADDRS: [&str; 2] = [
-    "192.168.3.255:9",
-    "255.255.255.255:9",
-];
+const BROADCAST_ADDRS: [&str; 2] = ["192.168.3.255:9", "255.255.255.255:9"];
 
-const CONFIG_PATHS: [&str; 2] = [
-    "/etc/kururu-wake.conf",
-    "/etc/wol-relay.env",
-];
+const CONFIG_PATHS: [&str; 2] = ["/etc/kururu-wake.conf", "/etc/wol-relay.env"];
 
 const LOG_FILE: &str = "/var/log/kururu-wol.log";
-
-/// Returns "[HH:MM:SS]" in Brasília time (UTC-3, fixed — Brazil abolished DST in 2019).
-/// Pure Rust, no libc / TZ database lookup required.
-fn timestamp_str() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    // UTC-3 = subtract 3 hours (10800s)
-    let local = secs.saturating_sub(3 * 3600);
-    let h = (local / 3600) % 24;
-    let m = (local / 60) % 60;
-    let s = local % 60;
-    format!("[{:02}:{:02}:{:02}]", h, m, s)
-}
 
 fn log_action(msg: &str) {
     let ts = timestamp_str();
@@ -44,7 +24,6 @@ fn log_action(msg: &str) {
         let _ = writeln!(f, "{}", line);
     }
 }
-
 
 fn parse_mac(input: &str) -> Option<[u8; 6]> {
     let cleaned: String = input.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -116,8 +95,8 @@ fn send_magic_packet(mac: [u8; 6], target_name: &str) -> Result<(), String> {
         packet[6 + i * 6..6 + (i + 1) * 6].copy_from_slice(&mac);
     }
 
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .map_err(|e| format!("Failed to bind UDP socket: {}", e))?;
+    let socket =
+        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("Failed to bind UDP socket: {}", e))?;
     socket
         .set_broadcast(true)
         .map_err(|e| format!("Failed to enable broadcast: {}", e))?;
@@ -148,7 +127,10 @@ fn trigger_system_shutdown() {
     thread::spawn(|| {
         thread::sleep(Duration::from_millis(500));
         let candidates: &[(&str, &[&str])] = &[
-            ("/usr/bin/systemd-run", &["--on-active=2s", "/usr/sbin/shutdown", "-P", "now"]),
+            (
+                "/usr/bin/systemd-run",
+                &["--on-active=2s", "/usr/sbin/shutdown", "-P", "now"],
+            ),
             ("/usr/sbin/shutdown", &["-P", "now"]),
             ("/sbin/shutdown", &["-P", "now"]),
             ("/sbin/poweroff", &[]),
@@ -257,35 +239,20 @@ fn handle_http_client(mut stream: TcpStream, gate: &HomeGate) {
     };
 
     let req = String::from_utf8_lossy(&buf[..bytes_read]);
-    let first_line = req.lines().next().unwrap_or_default();
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-
-    if parts.len() < 2 {
+    let Some((is_head, path)) = request_line(&req) else {
         return;
-    }
-
-    let is_head = parts[0] == "HEAD";
-    let path = parts[1];
+    };
 
     if path == "/" || path == "/health" || path == "/health/" {
         let body = r#"{"status":"online","service":"kururu-wol-relay","node":"kururu"}"#;
-        let response = if is_head {
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-        } else {
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-        };
-        let _ = stream.write_all(response.as_bytes());
+        write_json(&mut stream, "200 OK", body, is_head);
         return;
     }
 
-    if path == "/power/shutdown" || path == "/power/shutdown/" || path.starts_with("/power/shutdown?") {
+    if path == "/power/shutdown"
+        || path == "/power/shutdown/"
+        || path.starts_with("/power/shutdown?")
+    {
         handle_shutdown(
             &mut stream,
             gate,
@@ -330,26 +297,62 @@ fn handle_http_client(mut stream: TcpStream, gate: &HomeGate) {
                 ),
             };
 
-            let response = format!(
-                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                status_code,
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
+            write_json(&mut stream, status_code, &body, false);
         } else {
             let body = format!(
                 r#"{{"status":"error","message":"Target '{}' not found in /etc/kururu-wake.conf and is not a valid MAC"}}"#,
                 target
             );
-            let response = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
+            write_json(&mut stream, "404 Not Found", &body, false);
         }
     }
+}
+
+/// (is it a HEAD request, path) of an HTTP request line.
+fn request_line(req: &str) -> Option<(bool, &str)> {
+    let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+    Some((method == "HEAD", path))
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, body: &str, head_only: bool) {
+    let mut response = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        body.len()
+    );
+    if !head_only {
+        response.push_str(body);
+    }
+    let _ = stream.write_all(response.as_bytes());
+}
+
+fn listen_address(port: u16) -> String {
+    let host = env::var("WOL_LISTEN_ADDR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    let port = env::var("WOL_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(port);
+    format!("{}:{}", host, port)
+}
+
+/// Sentinel modes that exit on their own and guard nothing.
+const SENTINEL_ONE_SHOT_FLAGS: [&[u8]; 2] = [b"--assess", b"--test-alert"];
+
+/// True when a `/proc/<pid>/cmdline` belongs to the sentinel daemon: the program itself, not any
+/// command that merely mentions its name, such as `tail -f` on its log (HB-175). A zombie has an
+/// empty command line and does not count.
+fn is_sentinel_daemon(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|byte| *byte == 0);
+    let program = args
+        .next()
+        .and_then(|path| path.rsplit(|byte| *byte == b'/').next());
+    program == Some(b"kururu-sentinel".as_slice())
+        && !args.any(|arg| SENTINEL_ONE_SHOT_FLAGS.contains(&arg))
 }
 
 fn ensure_sentinel_running() {
@@ -357,18 +360,11 @@ fn ensure_sentinel_running() {
     if !std::path::Path::new(sentinel_path).exists() {
         return;
     }
-    let mut already_running = false;
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let cmdline = entry.path().join("cmdline");
-            if let Ok(content) = fs::read_to_string(cmdline) {
-                if content.contains("kururu-sentinel") {
-                    already_running = true;
-                    break;
-                }
-            }
-        }
-    }
+    let already_running = fs::read_dir("/proc").is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| is_sentinel_daemon(&cmdline))
+        })
+    });
     if !already_running {
         log_action("[SUPERVISOR] Spawning kururu-sentinel daemon in background...");
         let _ = std::process::Command::new(sentinel_path).spawn();
@@ -388,15 +384,7 @@ fn run_daemon(port: u16) {
         ensure_sentinel_running();
     });
 
-    let host = env::var("WOL_LISTEN_ADDR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0.0.0.0".to_string());
-    let effective_port = env::var("WOL_PORT")
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(port);
-    let bind_addr = format!("{}:{}", host, effective_port);
+    let bind_addr = listen_address(port);
     log_action(&format!(
         "[Kururu WOL Daemon] Starting HTTP listener on {}...",
         bind_addr
@@ -432,8 +420,9 @@ fn forward_get(addr_str: &str, path: &str, timeout_ms: u64) -> Result<String, St
     if socket_addrs.is_empty() {
         return Err(format!("No address resolved for {}", addr_str));
     }
-    let mut stream = TcpStream::connect_timeout(&socket_addrs[0], Duration::from_millis(timeout_ms))
-        .map_err(|e| format!("Connect to {} failed: {}", addr_str, e))?;
+    let mut stream =
+        TcpStream::connect_timeout(&socket_addrs[0], Duration::from_millis(timeout_ms))
+            .map_err(|e| format!("Connect to {} failed: {}", addr_str, e))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
 
@@ -469,18 +458,13 @@ fn handle_dispatcher_client(mut stream: TcpStream) {
     };
 
     let req = String::from_utf8_lossy(&buf[..bytes_read]);
-    let first_line = req.lines().next().unwrap_or_default();
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-
-    if parts.len() < 2 {
+    let Some((is_head, path)) = request_line(&req) else {
         return;
-    }
-
-    let is_head = parts[0] == "HEAD";
-    let path = parts[1];
+    };
 
     let kururu_addr = env::var("KURURU_ADDR").unwrap_or_else(|_| "100.127.188.45:9096".to_string());
-    let psicopompo_addr = env::var("PSICOPOMPO_ADDR").unwrap_or_else(|_| "100.82.51.112:9096".to_string());
+    let psicopompo_addr =
+        env::var("PSICOPOMPO_ADDR").unwrap_or_else(|_| "100.82.51.112:9096".to_string());
     let kavure_addr = env::var("KAVURE_ADDR").unwrap_or_else(|_| "100.124.146.77:9096".to_string());
 
     if path == "/" || path == "/health" || path == "/health/" {
@@ -512,21 +496,7 @@ fn handle_dispatcher_client(mut stream: TcpStream) {
             )
         };
 
-        let response = if is_head {
-            format!(
-                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                status_code,
-                body.len()
-            )
-        } else {
-            format!(
-                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                status_code,
-                body.len(),
-                body
-            )
-        };
-        let _ = stream.write_all(response.as_bytes());
+        write_json(&mut stream, status_code, &body, is_head);
         return;
     }
 
@@ -536,120 +506,73 @@ fn handle_dispatcher_client(mut stream: TcpStream) {
         String::new()
     };
 
-    if target == "kavure" {
-        log_action("[Dispatcher] Wake request for kavure -> trying kururu primary...");
-        match forward_get(&kururu_addr, "/wake/kavure", 1500) {
-            Ok(_) => {
-                log_action("[Dispatcher] Successfully woke kavure via kururu");
-                let body = r#"{"status":"ok","target":"kavure","via":"kururu","emitted":true}"#;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-            Err(e1) => {
-                log_action(&format!(
-                    "[Dispatcher] Kururu failed ({}). Falling back to psicopompo...",
-                    e1
-                ));
-                match forward_get(&psicopompo_addr, "/wake", 1500) {
-                    Ok(_) => {
-                        log_action("[Dispatcher] Successfully woke kavure via psicopompo fallback");
-                        let body = r#"{"status":"ok","target":"kavure","via":"psicopompo","emitted":true}"#;
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                    Err(e2) => {
-                        log_action(&format!(
-                            "[Dispatcher] Psicopompo fallback also failed ({})",
-                            e2
-                        ));
-                        let body = format!(
-                            r#"{{"status":"error","target":"kavure","message":"All wake nodes offline (kururu: {}, psicopompo: {})"}}"#,
-                            e1, e2
-                        );
-                        let response = format!(
-                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                }
-            }
+    match target.as_str() {
+        "kavure" => wake_with_fallback(&mut stream, &target, &kururu_addr, &psicopompo_addr),
+        "psicopompo" => wake_with_fallback(&mut stream, &target, &kururu_addr, &kavure_addr),
+        _ => {
+            let body = format!(
+                r#"{{"status":"error","message":"Unknown target '{}'"}}"#,
+                target
+            );
+            write_json(&mut stream, "404 Not Found", &body, false);
         }
-    } else if target == "psicopompo" {
-        log_action("[Dispatcher] Wake request for psicopompo -> trying kururu primary...");
-        match forward_get(&kururu_addr, "/wake/psicopompo", 1500) {
-            Ok(_) => {
-                log_action("[Dispatcher] Successfully woke psicopompo via kururu");
-                let body = r#"{"status":"ok","target":"psicopompo","via":"kururu","emitted":true}"#;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-            Err(e1) => {
-                log_action(&format!(
-                    "[Dispatcher] Kururu failed ({}). Falling back to kavure...",
-                    e1
-                ));
-                match forward_get(&kavure_addr, "/wake", 1500) {
-                    Ok(_) => {
-                        log_action("[Dispatcher] Successfully woke psicopompo via kavure fallback");
-                        let body = r#"{"status":"ok","target":"psicopompo","via":"kavure","emitted":true}"#;
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                    Err(e2) => {
-                        log_action(&format!("[Dispatcher] Kavure fallback also failed ({})", e2));
-                        let body = format!(
-                            r#"{{"status":"error","target":"psicopompo","message":"All wake nodes offline (kururu: {}, kavure: {})"}}"#,
-                            e1, e2
-                        );
-                        let response = format!(
-                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                }
-            }
-        }
+    }
+}
+
+/// Wakes `target` through kururu and, when kururu fails, through the other x86 host.
+fn wake_with_fallback(
+    stream: &mut TcpStream,
+    target: &str,
+    kururu_addr: &str,
+    fallback_addr: &str,
+) {
+    let (fallback, fallback_title) = if target == "kavure" {
+        ("psicopompo", "Psicopompo")
     } else {
-        let body = format!(r#"{{"status":"error","message":"Unknown target '{}'"}}"#, target);
-        let response = format!(
-            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(response.as_bytes());
+        ("kavure", "Kavure")
+    };
+    let woken = |via: &str| {
+        format!(r#"{{"status":"ok","target":"{target}","via":"{via}","emitted":true}}"#)
+    };
+
+    log_action(&format!(
+        "[Dispatcher] Wake request for {target} -> trying kururu primary..."
+    ));
+    let primary = match forward_get(kururu_addr, &format!("/wake/{target}"), 1500) {
+        Ok(_) => {
+            log_action(&format!(
+                "[Dispatcher] Successfully woke {target} via kururu"
+            ));
+            write_json(stream, "200 OK", &woken("kururu"), false);
+            return;
+        }
+        Err(e) => e,
+    };
+
+    log_action(&format!(
+        "[Dispatcher] Kururu failed ({primary}). Falling back to {fallback}..."
+    ));
+    match forward_get(fallback_addr, "/wake", 1500) {
+        Ok(_) => {
+            log_action(&format!(
+                "[Dispatcher] Successfully woke {target} via {fallback} fallback"
+            ));
+            write_json(stream, "200 OK", &woken(fallback), false);
+        }
+        Err(secondary) => {
+            log_action(&format!(
+                "[Dispatcher] {fallback_title} fallback also failed ({secondary})"
+            ));
+            let body = format!(
+                r#"{{"status":"error","target":"{target}","message":"All wake nodes offline (kururu: {primary}, {fallback}: {secondary})"}}"#
+            );
+            write_json(stream, "503 Service Unavailable", &body, false);
+        }
     }
 }
 
 fn run_dispatcher(port: u16) {
-    let host = env::var("WOL_LISTEN_ADDR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0.0.0.0".to_string());
-    let effective_port = env::var("WOL_PORT")
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(port);
-    let bind_addr = format!("{}:{}", host, effective_port);
+    let bind_addr = listen_address(port);
     log_action(&format!(
         "[WOL Dispatcher] Starting Smart Dispatcher HTTP listener on {}...",
         bind_addr
@@ -678,7 +601,9 @@ fn print_usage() {
     println!("  kururu-wake <HOSTNAME|MAC>         Send Magic Packet to configured target or MAC");
     println!("  kururu-wake --daemon [PORT]        Run HTTP WOL Relay daemon (default: 9096)");
     println!("  kururu-wake --dispatcher [PORT]    Run Smart WoL Dispatcher with auto-failover (default: 9096)");
-    println!("  kururu-wake --check-home           Report whether a shutdown request would be accepted");
+    println!(
+        "  kururu-wake --check-home           Report whether a shutdown request would be accepted"
+    );
     println!("\nConfiguration:");
     println!("  Targets are mapped in /etc/kururu-wake.conf (e.g. host=aa:bb:cc:dd:ee:ff)");
     println!("  POST /power/shutdown is accepted only on the home LAN (environment variables):");
@@ -741,6 +666,25 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_daemon_itself_counts_as_a_running_sentinel() {
+        assert!(is_sentinel_daemon(b"/usr/local/bin/kururu-sentinel\0"));
+        assert!(is_sentinel_daemon(b"kururu-sentinel\0--dry-run-shutdown\0"));
+        assert!(!is_sentinel_daemon(b""));
+        assert!(!is_sentinel_daemon(
+            b"tail\0-f\0/data/kururu-sentinel.log\0"
+        ));
+        assert!(!is_sentinel_daemon(
+            b"sh\0-c\0cat /data/kururu-sentinel.pid\0"
+        ));
+        assert!(!is_sentinel_daemon(
+            b"/usr/local/bin/kururu-sentinel\0--assess\0"
+        ));
+        assert!(!is_sentinel_daemon(
+            b"/usr/local/bin/kururu-sentinel\0--test-alert\0"
+        ));
+    }
+
     /// A host with no route to the home gateway.
     struct Away;
 
@@ -769,7 +713,11 @@ mod tests {
             (key == home_gate::ENV_GATEWAY_MAC).then(|| "02:00:00:00:00:01".to_string())
         });
         let (response, powered_off) = request(config);
-        assert!(response.starts_with("HTTP/1.1 409 Conflict\r\n"), "{}", response);
+        assert!(
+            response.starts_with("HTTP/1.1 409 Conflict\r\n"),
+            "{}",
+            response
+        );
         // The sentinel treats any response containing this text as an accepted shutdown.
         assert!(!response.contains("200 OK"));
         assert!(!powered_off);

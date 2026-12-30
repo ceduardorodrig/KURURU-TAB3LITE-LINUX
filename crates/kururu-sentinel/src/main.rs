@@ -5,11 +5,13 @@
 //!
 //! Target: Samsung Galaxy Tab 3 Lite (SM-T110) running Alpine Linux 3.20 (ARMv7)
 
+use kururu_common::timestamp_str;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +21,40 @@ const DEFAULT_BLACKOUT_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_RECOVERY_QUARANTINE_SECS: u64 = 180;
 const PROBE_INTERVAL_SECS: u64 = 5;
 const CRITICAL_BATTERY_PERCENT: u8 = 20;
+
+/// Most that one loop iteration may add to (or take from) a timer. A normal iteration is 5-12 s, so
+/// this never bites in service. It exists for a stalled loop or a long pause: one sample must not
+/// stand for minutes nobody observed, so reaching 180 s always takes several separate readings
+/// (HB-173).
+const MAX_TICK_CREDIT: Duration = Duration::from_secs(30);
+
+/// Blackout debit after `elapsed` of monotonic time: grows by that time on battery and drains twice
+/// as fast on AC (leaky bucket). Counting iterations instead undercounted by half with the WAN down
+/// (HB-173).
+fn debit_after(debit: Duration, elapsed: Duration, ac: bool) -> Duration {
+    let step = elapsed.min(MAX_TICK_CREDIT);
+    if ac {
+        debit.saturating_sub(step * 2)
+    } else {
+        debit.saturating_add(step)
+    }
+}
+
+/// Continuous AC time of the recovery quarantine after `elapsed` more of it.
+fn quarantine_after(stable: Duration, elapsed: Duration) -> Duration {
+    stable.saturating_add(elapsed.min(MAX_TICK_CREDIT))
+}
+
+/// Rehearsal switch: the countdown runs for real, the shutdown request is only logged.
+const DRY_RUN_FLAG: &str = "--dry-run-shutdown";
+const DRY_RUN_ENV: &str = "KURURU_SHUTDOWN_DRY_RUN";
+
+/// Off unless the flag is given or the variable holds something other than empty or `0`: a value
+/// such as `true` must not silently leave the shutdown live during a rehearsal.
+fn dry_run_requested(args: &[String], env_value: Option<&str>) -> bool {
+    args.iter().any(|arg| arg == DRY_RUN_FLAG)
+        || env_value.is_some_and(|value| !value.is_empty() && value != "0")
+}
 
 // SMB327 / SMB328 hardware charge termination (float) voltage cap (HB-105):
 // Register 0x02 (SMB327_FLOAT_VOLTAGE) bits 6:1 = 0x21 (0x42) -> 4.14 V (~90% Li-ion ceiling).
@@ -71,7 +107,12 @@ const WOL_LOCAL_URL: &str = "http://127.0.0.1:9096";
 // ntfy is self-hosted on ybytu and private to the tailnet (unauthenticated topics by design), and
 // it is already the fleet's alert channel. Absence of these pushes is the alarm.
 const NTFY_ALERTS_URL: &str = "http://100.115.253.109:8083/alerts";
+const NTFY_HEARTBEAT_URL: &str = "http://100.115.253.109:8083/kururu-heartbeat";
 const NTFY_PUSH_INTERVAL_SECS: u64 = 300;
+// A 3 s budget produced false negatives: the server stored the message and the client
+// timed out its own read, logging "Non-200 response: empty" (2026-12-04 diagnosis).
+// Android Wi-Fi doze routinely takes 5 s to answer the first packet.
+const NTFY_TIMEOUT_MS: u64 = 15000;
 
 // External WAN probe IPs
 const WAN_PRIMARY_IP: &str = "1.1.1.1";
@@ -161,20 +202,6 @@ fn rotate_if_needed(path: &Path) {
     let _ = fs::rename(&base, format!("{}.1", base));
 }
 
-/// Returns formatted timestamp "[HH:MM:SS]" in Brasilia Time (UTC-3)
-fn timestamp_str() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    // UTC-3 = subtract 3 hours (10800s)
-    let local = secs.saturating_sub(3 * 3600);
-    let h = (local / 3600) % 24;
-    let m = (local / 60) % 60;
-    let s = local % 60;
-    format!("[{:02}:{:02}:{:02}]", h, m, s)
-}
-
 fn log_event(msg: &str) {
     let ts = timestamp_str();
     let line = format!("{} {}", ts, msg);
@@ -262,22 +289,63 @@ fn state_label(state: &SentinelState) -> &'static str {
 /// Pushes one state line to the fleet's ntfy topic. The guardian reports *in*, so silence is the
 /// alarm — no monitor has to poll a host that may be the one that died. Every failure is logged
 /// and swallowed: a broken network must never take the guardian down with it.
-fn push_state(state: &SentinelState, debit: u64) {
+fn push_state(state: &SentinelState, debit: Duration, dry_run: bool) {
     let battery = read_battery_capacity()
         .map(|percent| format!("{}%", percent))
         .unwrap_or_else(|| "N/A".to_string());
     let float_reg = read_float_voltage_reg().unwrap_or_else(|| "?".to_string());
     let ac = if is_ac_online() { 1 } else { 0 };
     let body = format!(
-        "kururu guardian: state={} ac={} bat={} float_reg_0x02={} debit={}s",
+        "kururu guardian: state={} ac={} bat={} float_reg_0x02={} debit={}s{}",
         state_label(state),
         ac,
         battery,
         float_reg,
-        debit
+        debit.as_secs(),
+        if dry_run { " SHUTDOWN-DRY-RUN" } else { "" }
     );
-    let headers = [("Title", "kururu power guardian"), ("Tags", "battery,guardian")];
-    if let Err(err) = send_http_post_with(NTFY_ALERTS_URL, &body, &headers, 3000) {
+    queue_push(PushJob::Heartbeat(body));
+}
+
+/// A message waiting for the sender thread.
+enum PushJob {
+    Heartbeat(String),
+    Alert(String),
+}
+
+/// Messages that may wait while one send is stuck; beyond this they are dropped, never awaited.
+const PUSH_QUEUE_LEN: usize = 8;
+
+/// Hands a message to the sender thread. With the WAN down every send blocks for up to
+/// `NTFY_TIMEOUT_MS`, and the state machine must not wait for it (HB-173).
+fn queue_push(job: PushJob) {
+    static SENDER: OnceLock<SyncSender<PushJob>> = OnceLock::new();
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = sync_channel(PUSH_QUEUE_LEN);
+        thread::spawn(move || {
+            for job in rx {
+                match job {
+                    PushJob::Heartbeat(body) => deliver_heartbeat(&body),
+                    PushJob::Alert(summary) => {
+                        deliver_alert(&summary);
+                    }
+                }
+            }
+        });
+        tx
+    });
+    if sender.try_send(job).is_err() {
+        log_event("[NTFY] push queue full, message dropped");
+    }
+}
+
+fn deliver_heartbeat(body: &str) {
+    let headers = [
+        ("Title", "kururu power guardian"),
+        ("Tags", "battery,guardian"),
+        ("Priority", "min"),
+    ];
+    if let Err(err) = send_http_post_with(NTFY_HEARTBEAT_URL, body, &headers, NTFY_TIMEOUT_MS) {
         log_event(&format!("[NTFY] heartbeat push failed: {}", err));
     }
 }
@@ -474,7 +542,7 @@ fn unknown_escalates(witness: MainsWitness, battery: Option<u8>) -> bool {
 /// minute and train everyone to ignore the fleet topic — the opposite of the guardian's purpose.
 fn push_alert(summary: &str) {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     static RECENT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let recent = RECENT.get_or_init(|| Mutex::new(HashMap::new()));
@@ -490,10 +558,23 @@ fn push_alert(summary: &str) {
         seen.insert(summary.to_string(), now);
     }
 
+    queue_push(PushJob::Alert(summary.to_string()));
+}
+
+/// Sends one alert and waits for the answer. Returns false when the send failed. Both outcomes are
+/// logged: an alert is rare, so the log must say that it left, not only that it did not (HB-151).
+fn deliver_alert(summary: &str) -> bool {
     let body = format!("kururu guardian: {}", summary);
     let headers = [("Title", "kururu power guardian"), ("Tags", "warning,battery,guardian")];
-    if let Err(err) = send_http_post_with(NTFY_ALERTS_URL, &body, &headers, 3000) {
-        log_event(&format!("[NTFY] alert push failed: {}", err));
+    match send_http_post_with(NTFY_ALERTS_URL, &body, &headers, NTFY_TIMEOUT_MS) {
+        Ok(status) => {
+            log_event(&format!("[NTFY] alert delivered ({}): {}", status, summary));
+            true
+        }
+        Err(err) => {
+            log_event(&format!("[NTFY] alert push failed: {}", err));
+            false
+        }
     }
 }
 
@@ -592,10 +673,9 @@ fn ping_check(ip: &str, timeout_secs: u64) -> bool {
 
 /// Checks external WAN connectivity
 fn is_wan_online() -> bool {
-    if ping_check(WAN_PRIMARY_IP, 2) {
-        return true;
-    }
-    ping_check(WAN_BACKUP_IP, 2)
+    // Both probes at once: with the WAN down, one after the other cost two full timeouts (HB-173).
+    let backup = thread::spawn(|| ping_check(WAN_BACKUP_IP, 2));
+    ping_check(WAN_PRIMARY_IP, 2) || backup.join().unwrap_or(false)
 }
 
 /// Sends an HTTP POST request to trigger remote shutdown
@@ -647,14 +727,27 @@ fn send_http_post_with(
         .write_all(request.as_bytes())
         .map_err(|e| format!("Write failed: {}", e))?;
 
+    // One read is enough for the status line. Reading to EOF made the client wait for a
+    // connection close that ntfy does not always send, and the resulting timeout was
+    // reported as a failed delivery while the message had been stored (F10).
     let mut response = Vec::new();
-    let _ = stream.read_to_end(&mut response);
-    let resp_str = String::from_utf8_lossy(&response).to_string();
+    let mut buf = [0u8; 512];
+    if let Err(err) = stream.read(&mut buf) {
+        return Err(format!("no response within {}ms: {}", timeout_ms, err));
+    }
+    response.extend_from_slice(&buf);
 
-    if resp_str.contains("200 OK") {
-        Ok(resp_str)
+    let resp_str = String::from_utf8_lossy(&response).to_string();
+    let status_line = resp_str.lines().next().unwrap_or("");
+    if status_line.contains("200") {
+        Ok(status_line.to_string())
+    } else if status_line.is_empty() {
+        Err(format!(
+            "no status line within {}ms (the server may still have stored the message)",
+            timeout_ms
+        ))
     } else {
-        Err(format!("Non-200 response: {}", resp_str.lines().next().unwrap_or("empty")))
+        Err(format!("Non-200 response: {}", status_line))
     }
 }
 
@@ -710,7 +803,25 @@ fn trigger_node_shutdown(node_name: &str, lan_ip: &str, ts_ip: &str) {
 }
 
 /// Dispatches simultaneous shutdown commands to Kavure and Psicopompo
-fn trigger_parallel_shutdown() {
+fn trigger_parallel_shutdown(dry_run: bool) {
+    if dry_run {
+        for (name, lan_ip, ts_ip) in [
+            ("Kavure", KAVURE_LAN_IP, KAVURE_TS_IP),
+            ("Psicopompo", PSICOPOMPO_LAN_IP, PSICOPOMPO_TS_IP),
+        ] {
+            log_event(&format!(
+                "[DRY-RUN] Would POST /power/shutdown to {} ({} and {}) at unix time {}. Nothing sent.",
+                name,
+                lan_ip,
+                ts_ip,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            ));
+        }
+        return;
+    }
     log_event("[ACTION: SHUTDOWN] Emitting parallel shutdown signals via LAN ⚡ Tailscale...");
 
     let h1 = thread::spawn(|| {
@@ -764,7 +875,7 @@ enum SentinelState {
     BlackoutPending(BlackoutReason),
     ExecutingShutdown,
     WaitingForPower,
-    StabilizingRecovery(u64),
+    StabilizingRecovery(Duration),
     ClosedLoopWake,
 }
 
@@ -777,6 +888,19 @@ enum SentinelState {
 /// The pid file is a hint, not a lock: a crashed daemon leaves it behind, so a stale pid is
 /// detected (`/proc/<pid>` absent) and taken over instead of blocking the next start forever.
 const PID_FILE: &str = "/data/kururu-sentinel.pid";
+
+/// A zombie keeps its `/proc/<pid>` entry until the parent reaps it, and `kururu-wake` never waits
+/// on the daemon it spawns. Counting it as alive blocked every restart after the daemon died
+/// (HB-151, 2026-12-10), so the state letter decides, not the directory.
+fn process_is_alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{}/stat", pid))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .map(|(_, rest)| !rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
 
 fn claim_single_instance(path: &Path) -> bool {
     let pid = std::process::id();
@@ -795,7 +919,7 @@ fn claim_single_instance(path: &Path) -> bool {
                     .and_then(|content| content.trim().parse::<u32>().ok());
                 match holder {
                     // A live holder means this start loses, by design.
-                    Some(other) if Path::new(&format!("/proc/{}", other)).exists() => return false,
+                    Some(other) if process_is_alive(other) => return false,
                     // Stale pid (crashed daemon): take the file over instead of blocking forever.
                     _ => {
                         let _ = fs::remove_file(path);
@@ -810,6 +934,26 @@ fn claim_single_instance(path: &Path) -> bool {
     false
 }
 
+/// Mains is back: leave the battery states and recalibrate the dock on the next cycle.
+fn resume_ac_normal(state: &mut SentinelState, dock_baseline: &mut Option<Vector3D>) {
+    log_event("[INFO] AC power reconnected. Resuming AcNormal state.");
+    *state = SentinelState::AcNormal;
+    *dock_baseline = None;
+}
+
+/// Safety watchdog for the states that run on battery without a blackout verdict.
+fn escalate_if_battery_critical(state: &mut SentinelState, context: &str) {
+    if let Some(cap) = read_battery_capacity() {
+        if cap <= CRITICAL_BATTERY_PERCENT {
+            log_event(&format!(
+                "[CRITICAL] Tablet battery critically low ({}% <= {}%) {}! Escalating to BlackoutPending.",
+                cap, CRITICAL_BATTERY_PERCENT, context
+            ));
+            *state = SentinelState::BlackoutPending(BlackoutReason::CriticalBattery);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -821,7 +965,17 @@ fn main() {
         return;
     }
 
+    // Delivery check: one labelled alert through the same path a real one takes, then exit. Like
+    // `--assess`, it never claims the pid file and never enters the FSM.
+    if args.iter().any(|arg| arg == "--test-alert") {
+        if !deliver_alert("TEST ONLY, no outage: checking the alert path (--test-alert)") {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let lamps = lamp_targets(&args);
+    let dry_run = dry_run_requested(&args, std::env::var(DRY_RUN_ENV).ok().as_deref());
 
     if !claim_single_instance(Path::new(PID_FILE)) {
         eprintln!("kururu-sentinel: another instance already holds {}", PID_FILE);
@@ -847,9 +1001,14 @@ fn main() {
         KAVURE_LAN_IP, KAVURE_TS_IP, PSICOPOMPO_LAN_IP, PSICOPOMPO_TS_IP
     ));
     log_event("=================================================================");
+    if dry_run {
+        log_event("[DRY-RUN] SHUTDOWN DRY RUN IS ON: a blackout will NOT power off any host.");
+        push_alert("SHUTDOWN DRY RUN IS ON: a blackout will NOT power off any host");
+    }
 
     let mut state = SentinelState::AcNormal;
-    let mut blackout_debit_secs: u64 = 0;
+    let mut blackout_debit = Duration::ZERO;
+    let mut last_tick = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_push = Instant::now();
     let mut dock_baseline: Option<Vector3D> = None;
@@ -864,9 +1023,13 @@ fn main() {
     enforce_charger_float_voltage_cap();
 
     // One push at startup so the fleet knows the guardian (re)started; failure is non-fatal.
-    push_state(&state, blackout_debit_secs);
+    push_state(&state, blackout_debit, dry_run);
 
     loop {
+        // Time since the previous pass, probes and sleep included: what every timer is charged.
+        let now = Instant::now();
+        let elapsed = now.duration_since(last_tick);
+        last_tick = now;
         let ac = is_ac_online();
         if ac {
             enforce_charger_float_voltage_cap();
@@ -874,9 +1037,9 @@ fn main() {
 
         match state {
             SentinelState::AcNormal => {
-                // Drain any residual blackout debit gradually (10s per 5s cycle)
-                if blackout_debit_secs > 0 {
-                    blackout_debit_secs = blackout_debit_secs.saturating_sub(PROBE_INTERVAL_SECS * 2);
+                // Drain any residual blackout debit gradually (twice the time spent on AC)
+                if ac {
+                    blackout_debit = debit_after(blackout_debit, elapsed, true);
                 }
 
                 // Continuously calibrate dock baseline orientation while resting on AC
@@ -922,7 +1085,7 @@ fn main() {
                     match assessment.decision {
                         Decision::CableFault => {
                             state = SentinelState::CableFault;
-                            blackout_debit_secs = 0;
+                            blackout_debit = Duration::ZERO;
                         }
                         Decision::PortableUsage => state = SentinelState::PortableUsage,
                         Decision::Blackout(reason) => {
@@ -954,7 +1117,7 @@ fn main() {
                         if kav_up { "UP" } else { "DOWN" },
                         if psi_up { "UP" } else { "DOWN" },
                         base_str,
-                        blackout_debit_secs,
+                        blackout_debit.as_secs(),
                         witness_label(mains_witness(&lamps))
                     ));
                     last_heartbeat = Instant::now();
@@ -963,20 +1126,10 @@ fn main() {
 
             SentinelState::PortableUsage => {
                 if ac {
-                    log_event("[INFO] AC power reconnected. Resuming AcNormal state.");
-                    state = SentinelState::AcNormal;
-                    dock_baseline = None; // Trigger immediate recalibration to dock
+                    resume_ac_normal(&mut state, &mut dock_baseline);
                 } else {
                     // Check 1: Critical battery level (Safety Watchdog)
-                    if let Some(cap) = read_battery_capacity() {
-                        if cap <= CRITICAL_BATTERY_PERCENT {
-                            log_event(&format!(
-                                "[CRITICAL] Tablet battery critically low ({}% <= {}%) in portable mode! Escalating to BlackoutPending.",
-                                cap, CRITICAL_BATTERY_PERCENT
-                            ));
-                            state = SentinelState::BlackoutPending(BlackoutReason::CriticalBattery);
-                        }
-                    }
+                    escalate_if_battery_critical(&mut state, "in portable mode");
 
                     // Check 2: Physical return to resting dock position without AC
                     if state == SentinelState::PortableUsage {
@@ -1017,20 +1170,10 @@ fn main() {
 
             SentinelState::CableFault => {
                 if ac {
-                    log_event("[INFO] AC power reconnected. Resuming AcNormal state.");
-                    state = SentinelState::AcNormal;
-                    dock_baseline = None; // Trigger immediate recalibration to dock
+                    resume_ac_normal(&mut state, &mut dock_baseline);
                 } else {
                     // Check 1: Critical battery level (Safety Watchdog)
-                    if let Some(cap) = read_battery_capacity() {
-                        if cap <= CRITICAL_BATTERY_PERCENT {
-                            log_event(&format!(
-                                "[CRITICAL] Tablet battery critically low ({}% <= {}%) during CableFault! Escalating to BlackoutPending.",
-                                cap, CRITICAL_BATTERY_PERCENT
-                            ));
-                            state = SentinelState::BlackoutPending(BlackoutReason::CriticalBattery);
-                        }
-                    }
+                    escalate_if_battery_critical(&mut state, "during CableFault");
 
                     // Check 2: Physical movement
                     if state == SentinelState::CableFault {
@@ -1099,14 +1242,13 @@ fn main() {
 
             SentinelState::BlackoutPending(reason) => {
                 if ac {
-                    // Leaky bucket drain: AC present drains 2x probe interval per cycle
-                    let drain_rate = PROBE_INTERVAL_SECS * 2;
-                    blackout_debit_secs = blackout_debit_secs.saturating_sub(drain_rate);
+                    // Leaky bucket drain: AC present drains twice the elapsed time
+                    blackout_debit = debit_after(blackout_debit, elapsed, true);
                     log_event(&format!(
                         "[RECOVERY] AC detected in BlackoutPending. Draining debit: {}/{}s remaining.",
-                        blackout_debit_secs, DEFAULT_BLACKOUT_TIMEOUT_SECS
+                        blackout_debit.as_secs(), DEFAULT_BLACKOUT_TIMEOUT_SECS
                     ));
-                    if blackout_debit_secs == 0 {
+                    if blackout_debit.is_zero() {
                         log_event("[EVENT] AC power fully stabilized. Returning to AcNormal state.");
                         state = SentinelState::AcNormal;
                     }
@@ -1122,7 +1264,7 @@ fn main() {
                     if matches!(reason, BlackoutReason::StaticDockLostAc) && is_mains_grid_online(&lamps) {
                         log_event("[TRANSITION] Smart lamps became reachable during blackout countdown! Mains power restored -> CableFault.");
                         state = SentinelState::CableFault;
-                        blackout_debit_secs = 0;
+                        blackout_debit = Duration::ZERO;
                     }
 
                     // Check if conditions warrant de-escalation back to PortableUsage
@@ -1153,15 +1295,15 @@ fn main() {
 
                     if deescalate {
                         state = SentinelState::PortableUsage;
-                        blackout_debit_secs = 0;
+                        blackout_debit = Duration::ZERO;
                     } else {
-                        blackout_debit_secs += PROBE_INTERVAL_SECS;
+                        blackout_debit = debit_after(blackout_debit, elapsed, false);
                         log_event(&format!(
                             "[DEBIT] ac_online=0 reason={:?} delta={:.1} wan={} debit={}/{}s",
-                            reason, delta, if wan { "OK" } else { "FAIL" }, blackout_debit_secs, DEFAULT_BLACKOUT_TIMEOUT_SECS
+                            reason, delta, if wan { "OK" } else { "FAIL" }, blackout_debit.as_secs(), DEFAULT_BLACKOUT_TIMEOUT_SECS
                         ));
 
-                        if blackout_debit_secs >= DEFAULT_BLACKOUT_TIMEOUT_SECS {
+                        if blackout_debit >= Duration::from_secs(DEFAULT_BLACKOUT_TIMEOUT_SECS) {
                             log_event(&format!(
                                 "[CRITICAL] Blackout debit threshold reached (3 minutes) under reason {:?}. Triggering safe shutdown!",
                                 reason
@@ -1173,7 +1315,12 @@ fn main() {
             }
 
             SentinelState::ExecutingShutdown => {
-                trigger_parallel_shutdown();
+                trigger_parallel_shutdown(dry_run);
+                if dry_run {
+                    log_event("[DRY-RUN] Hosts left running. Transitioning to WaitingForPower.");
+                    state = SentinelState::WaitingForPower;
+                    continue;
+                }
 
                 // Wait for hosts to enter S5
                 log_event("[SHUTDOWN] Waiting for hosts to enter S5 soft-off state...");
@@ -1202,25 +1349,25 @@ fn main() {
             SentinelState::WaitingForPower => {
                 if ac {
                     log_event("[EVENT] AC power detected! Entering stabilization quarantine (target: 180s continuous).");
-                    state = SentinelState::StabilizingRecovery(0);
+                    state = SentinelState::StabilizingRecovery(Duration::ZERO);
                 }
             }
 
-            SentinelState::StabilizingRecovery(elapsed) => {
+            SentinelState::StabilizingRecovery(stable) => {
                 if !ac {
                     log_event("[WARN] AC power flapped/lost during stabilization! Resetting quarantine to WaitingForPower.");
                     state = SentinelState::WaitingForPower;
                 } else {
-                    let next_elapsed = elapsed + PROBE_INTERVAL_SECS;
-                    if next_elapsed >= DEFAULT_RECOVERY_QUARANTINE_SECS {
+                    let next_stable = quarantine_after(stable, elapsed);
+                    if next_stable >= Duration::from_secs(DEFAULT_RECOVERY_QUARANTINE_SECS) {
                         log_event("[STABLE] 3-minute stabilization quarantine completed without fluctuations! Initiating recovery.");
                         state = SentinelState::ClosedLoopWake;
                     } else {
                         log_event(&format!(
                             "[QUARANTINE] ac_online=1 stable={}/{}s",
-                            next_elapsed, DEFAULT_RECOVERY_QUARANTINE_SECS
+                            next_stable.as_secs(), DEFAULT_RECOVERY_QUARANTINE_SECS
                         ));
-                        state = SentinelState::StabilizingRecovery(next_elapsed);
+                        state = SentinelState::StabilizingRecovery(next_stable);
                     }
                 }
             }
@@ -1275,7 +1422,7 @@ fn main() {
         thread::sleep(Duration::from_secs(PROBE_INTERVAL_SECS));
 
         if last_push.elapsed() >= Duration::from_secs(NTFY_PUSH_INTERVAL_SECS) {
-            push_state(&state, blackout_debit_secs);
+            push_state(&state, blackout_debit, dry_run);
             last_push = Instant::now();
         }
     }
@@ -1295,9 +1442,65 @@ mod tests {
             "BlackoutPending"
         );
         assert_eq!(
-            state_label(&SentinelState::StabilizingRecovery(30)),
+            state_label(&SentinelState::StabilizingRecovery(Duration::from_secs(30))),
             "StabilizingRecovery"
         );
+    }
+
+    fn after_iterations(count: u32, each_secs: u64, start: Duration, ac: bool) -> Duration {
+        (0..count).fold(start, |debit, _| {
+            debit_after(debit, Duration::from_secs(each_secs), ac)
+        })
+    }
+
+    #[test]
+    fn slow_iterations_reach_the_threshold_by_elapsed_time() {
+        // The 2026-12-29 blackout: about 10 s per iteration with the WAN down (HB-173).
+        let threshold = Duration::from_secs(DEFAULT_BLACKOUT_TIMEOUT_SECS);
+        assert!(after_iterations(17, 10, Duration::ZERO, false) < threshold);
+        assert_eq!(after_iterations(18, 10, Duration::ZERO, false), threshold);
+    }
+
+    #[test]
+    fn debit_drains_at_twice_the_elapsed_time_on_ac() {
+        let full = Duration::from_secs(180);
+        assert_eq!(after_iterations(1, 10, full, true), Duration::from_secs(160));
+        assert_eq!(after_iterations(9, 10, full, true), Duration::ZERO);
+        assert_eq!(after_iterations(10, 10, full, true), Duration::ZERO);
+    }
+
+    #[test]
+    fn quarantine_counts_elapsed_time() {
+        let step = Duration::from_millis(10_500);
+        let stable = (0..17).fold(Duration::ZERO, |stable, _| quarantine_after(stable, step));
+        assert_eq!(stable, Duration::from_millis(178_500));
+        assert!(
+            quarantine_after(stable, step)
+                >= Duration::from_secs(DEFAULT_RECOVERY_QUARANTINE_SECS)
+        );
+    }
+
+    #[test]
+    fn one_stalled_iteration_cannot_complete_a_timer() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(debit_after(Duration::ZERO, hour, false), MAX_TICK_CREDIT);
+        assert_eq!(quarantine_after(Duration::ZERO, hour), MAX_TICK_CREDIT);
+        assert_eq!(
+            debit_after(Duration::from_secs(180), hour, true),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn shutdown_dry_run_is_off_by_default() {
+        let none: [String; 0] = [];
+        let flag = [DRY_RUN_FLAG.to_string()];
+        assert!(!dry_run_requested(&none, None));
+        assert!(!dry_run_requested(&none, Some("")));
+        assert!(!dry_run_requested(&none, Some("0")));
+        assert!(dry_run_requested(&none, Some("1")));
+        assert!(dry_run_requested(&none, Some("true")));
+        assert!(dry_run_requested(&flag, None));
     }
 
     #[test]
@@ -1313,6 +1516,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zombie_holder_is_taken_over() {
+        // Not waited on until the end, so the exited child stays a zombie for the whole claim.
+        let spawned = std::process::Command::new("true").spawn();
+        assert!(spawned.is_ok(), "cannot spawn the helper process");
+        let Ok(mut child) = spawned else { return };
+        let stat = format!("/proc/{}/stat", child.id());
+        let became_zombie = (0..200).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            fs::read_to_string(&stat).is_ok_and(|content| content.contains(") Z "))
+        });
+        assert!(became_zombie, "helper never reached the zombie state");
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!("kururu-pid-zombie-{}.pid", unique));
+        assert!(fs::write(&path, child.id().to_string()).is_ok());
+
+        let claimed = claim_single_instance(&path);
+
+        let _ = fs::remove_file(&path);
+        let _ = child.wait();
+        assert!(claimed, "a zombie holder must not block the next start");
     }
 
     #[test]
