@@ -1033,15 +1033,13 @@ fn main() {
         let ac = is_ac_online();
         if ac {
             enforce_charger_float_voltage_cap();
+            // Leaky bucket drain (twice the time spent on AC), in every state: a recovery that
+            // kept the old debit would shut the hosts down again seconds into a second cut (HB-176).
+            blackout_debit = debit_after(blackout_debit, elapsed, true);
         }
 
         match state {
             SentinelState::AcNormal => {
-                // Drain any residual blackout debit gradually (twice the time spent on AC)
-                if ac {
-                    blackout_debit = debit_after(blackout_debit, elapsed, true);
-                }
-
                 // Continuously calibrate dock baseline orientation while resting on AC
                 if let Some(curr_vec) = read_accelerometer() {
                     match dock_baseline {
@@ -1242,8 +1240,6 @@ fn main() {
 
             SentinelState::BlackoutPending(reason) => {
                 if ac {
-                    // Leaky bucket drain: AC present drains twice the elapsed time
-                    blackout_debit = debit_after(blackout_debit, elapsed, true);
                     log_event(&format!(
                         "[RECOVERY] AC detected in BlackoutPending. Draining debit: {}/{}s remaining.",
                         blackout_debit.as_secs(), DEFAULT_BLACKOUT_TIMEOUT_SECS
@@ -1364,8 +1360,8 @@ fn main() {
                         state = SentinelState::ClosedLoopWake;
                     } else {
                         log_event(&format!(
-                            "[QUARANTINE] ac_online=1 stable={}/{}s",
-                            next_stable.as_secs(), DEFAULT_RECOVERY_QUARANTINE_SECS
+                            "[QUARANTINE] ac_online=1 stable={}/{}s debit={}s",
+                            next_stable.as_secs(), DEFAULT_RECOVERY_QUARANTINE_SECS, blackout_debit.as_secs()
                         ));
                         state = SentinelState::StabilizingRecovery(next_stable);
                     }
